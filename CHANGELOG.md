@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.2](https://github.com/snakemake/snakemake-executor-plugin-slurm/compare/v2.8.1...v2.8.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* GPU name parser ([#499](https://github.com/snakemake/snakemake-executor-plugin-slurm/issues/499)) ([355885e](https://github.com/snakemake/snakemake-executor-plugin-slurm/commit/355885e028bc98f8c7e3c41b7afb95dc184ba1b0))
+
 ## [2.8.1](https://github.com/snakemake/snakemake-executor-plugin-slurm/compare/v2.8.0...v2.8.1) (2026-09-28)
 
 
