@@ -15,6 +15,7 @@ import base64
 import errno
 import json
 import re
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -603,6 +604,8 @@ class _NoopAsyncContext:
 def _make_check_executor():
     """Return an Executor stub wired for check_active_jobs tests."""
     executor = Executor.__new__(Executor)
+    executor.lock = threading.Lock()
+    executor.active_jobs = []
     executor.logger = MagicMock()
     executor.run_uuid = "run-uuid"
     executor.status_rate_limiter = _NoopAsyncContext()
@@ -716,6 +719,7 @@ class TestCheckActiveArrayJobs:
             with pytest.raises(WorkflowError, match="status-failure-limit"):
                 _run_check(executor, [job])
             assert query.await_count == 3 * failure_limit
+            assert executor.active_jobs == [job]
         executor.report_job_success.assert_not_called()
         executor.report_job_error.assert_not_called()
 
