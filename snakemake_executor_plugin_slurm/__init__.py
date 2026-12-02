@@ -1422,6 +1422,10 @@ class Executor(RemoteExecutor):
                 failure_limit is not None
                 and self._consecutive_failed_status_cycles >= failure_limit
             ):
+                # Jobs yielded before a raise are discarded by the caller,
+                # so restore them directly to keep them cancellable.
+                with self.lock:
+                    self.active_jobs.extend(active_jobs)
                 raise WorkflowError(
                     "SLURM status queries failed for "
                     f"{self._consecutive_failed_status_cycles} consecutive polling "
