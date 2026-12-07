@@ -7,7 +7,7 @@ assignees: ''
 
 ---
 
-<!-- Please do not post usage questions here. Ask them on Stack Overflow: https://discord.gg/StQ9nTC5UN -->
+<!-- Please do not post usage questions here. Ask them on Discord: https://discord.gg/StQ9nTC5UN -->
 
 **Software Versions**
 <!--Note the Snakemake version and the plugin version for which you experience the bug.
