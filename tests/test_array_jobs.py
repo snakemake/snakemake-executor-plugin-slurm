@@ -635,8 +635,8 @@ class TestCheckActiveArrayJobs:
     def _patch_all(self, monkeypatch, status_dict):
         """Patch all external dependencies used by check_active_jobs."""
 
-        async def _mock_query(command, logger):
-            return (status_dict, 0.01)
+        async def _mock_query(command, logger, *, with_details=False):
+            return ({} if with_details else status_dict, 0.01)
 
         monkeypatch.setattr(
             "snakemake_executor_plugin_slurm.query_job_status", _mock_query
