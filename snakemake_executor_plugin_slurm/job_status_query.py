@@ -213,6 +213,12 @@ async def query_job_status(command: str, logger):
         return status_of_jobs, query_duration
 
     except asyncio.TimeoutError:
+        # Cancelling communicate() does not stop the child: kill and reap it.
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass  # exited on its own in the meantime
+        await process.wait()
         logger.debug("SLURM query command timed out")
         return None, None
     except Exception as e:
