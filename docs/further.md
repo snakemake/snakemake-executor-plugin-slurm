@@ -364,27 +364,22 @@ Using `--slurm-array-jobs` SLURM job arrays can be submitted. `--slurm-array-job
 
 Note: group jobs cannot be array jobs.
 
-.. note:: Using array jobs does impose a synchronization overhead (all jobs of a particular rule need to be ready for execution).
+.. note:: An array submission is built from the jobs of a rule that Snakemake schedules together in one round (at most `--jobs`).
 
 When submitting array jobs, the `--slurm-array-limit` flag defines the
 maximum number of array tasks to be submitted in one job submission.
-If the number of tasks exceeds this limit, multiple array job submissions will be performed. This is useful to avoid hitting cluster limits on the maximum number of array tasks per job. Please obey your cluster limits and set this flag accordingly.
+Large batches are split across multiple array job submissions based on
+`--slurm-array-limit` and the maximum dispatch script size. This is useful to
+avoid hitting cluster limits on the maximum number of array tasks per job or
+submission script size. Please obey your cluster limits and set this flag
+accordingly.
 
-##### Array memory adjustment
+##### Array memory adjustment (deprecated)
 
-By default, the plugin increases an explicit memory request for an array job to
-account for the encoded array-job payload. If a job has no memory constraint,
-the plugin adds a minimal `--mem` request so that this adjustment is not lost.
-
-Some clusters derive memory allocation from other requested resources and do
-not allow an explicit memory option. Disable the adjustment on such clusters:
-
-```console
-snakemake --slurm-disable-memory-fudge ...
-```
-
-The default is `false`, preserving the standard array submission behavior. In a
-Snakemake profile, use `slurm-disable-memory-fudge: true` instead.
+`--slurm-disable-memory-fudge` (and `slurm-disable-memory-fudge` in profiles)
+is deprecated and has no effect. Array tasks are dispatched via a per-task
+`case "$SLURM_ARRAY_TASK_ID"` script and no longer carry an encoded payload, so
+no extra memory adjustment is added.
 
 
 #### MPI-specific Resources
