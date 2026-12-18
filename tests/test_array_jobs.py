@@ -11,10 +11,6 @@ TestWorkflows. They cover:
 """
 
 import asyncio
-import base64
-import errno
-import json
-import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -257,23 +253,37 @@ class TestRunJobsRouting:
         assert executor.run_job in methods
         assert executor.run_array_jobs in methods
 
-    def test_array_rule_waits_below_chunk_if_more_eligible_in_dag(self):
-        """
-        With DAG showing more pending jobs, do not submit until chunk
-        size is reached.
-        """
+    def test_array_rule_submits_immediately_even_if_more_ready_in_dag(self):
+        """Handed-over jobs are never dropped even if more are ready in DAG."""
         executor = _make_executor_stub(array_jobs="myrule", array_limit=10)
-        ready_jobs = [_make_mock_job(rule_name="myrule", jobid=i) for i in range(1, 6)]
-        pending_jobs = [
-            _make_mock_job(rule_name="myrule", jobid=i) for i in range(1, 101)
+        handed_over = [_make_mock_job(rule_name="myrule", jobid=i) for i in range(1, 6)]
+        other_ready = [
+            _make_mock_job(rule_name="myrule", jobid=100 + i) for i in range(100)
         ]
-        executor.workflow.dag = SimpleNamespace(needrun_jobs=lambda: pending_jobs)
+        executor.workflow.dag = SimpleNamespace(ready_jobs=other_ready)
 
-        executor.run_jobs(ready_jobs)
+        executor.run_jobs(handed_over)
 
-        assert executor._job_submission_executor.submit.call_count == 0
-        for job in ready_jobs:
-            job.log_info.assert_not_called()
+        calls = executor._job_submission_executor.submit.call_args_list
+        assert len(calls) == 1
+        assert calls[0][0][0] == executor.run_array_jobs
+        assert calls[0][0][1] == handed_over
+
+    def test_array_rule_single_handed_over_submits_even_if_more_ready_in_dag(self):
+        """A single handed-over job is submitted singly even when more are ready."""
+        executor = _make_executor_stub(array_jobs="myrule", array_limit=10)
+        handed_over = [_make_mock_job(rule_name="myrule", jobid=1)]
+        other_ready = [
+            _make_mock_job(rule_name="myrule", jobid=100 + i) for i in range(100)
+        ]
+        executor.workflow.dag = SimpleNamespace(ready_jobs=other_ready)
+
+        executor.run_jobs(handed_over)
+
+        calls = executor._job_submission_executor.submit.call_args_list
+        assert len(calls) == 1
+        assert calls[0][0][0] == executor.run_job
+        assert calls[0][0][1] == handed_over[0]
 
     def test_array_rule_submits_at_chunk_size_even_if_more_eligible_in_dag(self):
         """
@@ -352,9 +362,16 @@ class TestRunArrayJobs:
     def test_logfile_per_task_uses_resolved_jobid_and_index(
         self, tmp_path, mock_popen_success
     ):
-        """Reported logfile for each task is '<slurm_id>_<index>.log' (1-based)."""
+        """Reported logfile for each task matches rule_<name>/<jobid>_<idx>.log."""
         executor = self._build_executor(tmp_path)
-        jobs = self._make_jobs(n=2)
+        jobs = [
+            _make_mock_job(
+                rule_name="myrule",
+                jobid=i,
+                wildcards={"sample": f"S{i}"},
+            )
+            for i in range(1, 3)
+        ]
         executor.run_array_jobs(jobs)
 
         calls = executor._report_job_submission_threadsafe.call_args_list
@@ -362,6 +379,10 @@ class TestRunArrayJobs:
         for idx, c in enumerate(calls, start=1):
             job_info = c[0][0]
             assert job_info.aux["slurm_logfile"].name == f"987654_{idx}.log"
+            assert (
+                job_info.aux["slurm_logfile"].parent
+                == executor.slurm_logdir / "rule_myrule"
+            )
 
     def test_external_jobid_per_task_is_jobid_underscore_index(
         self, tmp_path, mock_popen_success
@@ -376,35 +397,32 @@ class TestRunArrayJobs:
         external_ids = [c[0][0].external_jobid for c in calls]
         assert external_ids == ["987654_1", "987654_2", "987654_3"]
 
-    def test_array_execs_task_1_absent_tasks_2_plus_present(
+    def test_array_dispatch_script_runs_each_tasks_own_command(
         self, tmp_path, mock_popen_success
     ):
-        """The --slurm-jobstep-array-execs map has keys 2,3,… but never 1.
-
-        Task 1 executes via the plain base exec_job; tasks 2+ are encoded
-        in the compressed map so the job-step can dispatch them.
-        """
+        """Each task ID dispatches its own outer command via stdin case script."""
         executor = self._build_executor(tmp_path)
         jobs = self._make_jobs(n=3)
         executor.run_array_jobs(jobs)
-        popen_call_str = mock_popen_success.call_args_list[0][0][0]
-        match = re.search(
-            r"--slurm-jobstep-array-execs=(?:'([A-Za-z0-9+/=]+)'|([A-Za-z0-9+/=]+))",
-            popen_call_str,
-        )
-        assert match, (
-            "Could not find --slurm-jobstep-array-execs in sbatch call.\n"
-            f"Call was: {popen_call_str!r}"
-        )
-        encoded_payload = match.group(1) or match.group(2)
-        array_execs = json.loads(base64.b64decode(encoded_payload).decode("utf-8"))
-        assert "1" not in array_execs
-        assert "2" in array_execs
-        assert "3" in array_execs
 
-    def test_memory_fudge_can_be_disabled(self, tmp_path, mock_popen_success):
+        popen_call_str = mock_popen_success.call_args_list[0][0][0]
+        assert "--array=1-3" in popen_call_str
+        assert "/dev/stdin" in popen_call_str
+        assert "--wrap" not in popen_call_str
+        assert "--slurm-jobstep-array-execs" not in popen_call_str
+
+        proc = mock_popen_success.return_value
+        script = proc.communicate.call_args.kwargs["input"]
+        assert script.startswith("#!/bin/sh\n")
+        assert 'case "$SLURM_ARRAY_TASK_ID" in' in script
+        for idx in (1, 2, 3):
+            assert f"{idx})\nsnakemake_exec_{idx}\n;;" in script
+
+    def test_no_memory_fudge_when_no_memory_resource(
+        self, tmp_path, mock_popen_success
+    ):
+        """When no memory resource is set, array submission adds no --mem flag."""
         executor = self._build_executor(tmp_path)
-        executor.workflow.executor_settings.disable_memory_fudge = True
         jobs = self._make_jobs(n=2)
 
         executor.run_array_jobs(jobs)
@@ -413,96 +431,102 @@ class TestRunArrayJobs:
         assert "--mem " not in popen_call_str
         assert "--mem-per-cpu " not in popen_call_str
 
-    def test_memory_fudge_remains_enabled_by_default(
-        self, tmp_path, mock_popen_success
-    ):
+    def test_explicit_memory_not_inflated_by_fudge(self, tmp_path, mock_popen_success):
+        """Explicit mem_mb is passed verbatim without payload fudge inflation."""
         executor = self._build_executor(tmp_path)
-        jobs = self._make_jobs(n=2)
+        jobs = [
+            _make_mock_job(rule_name="myrule", jobid=i, mem_mb=1000)
+            for i in range(1, 3)
+        ]
 
         executor.run_array_jobs(jobs)
 
         popen_call_str = mock_popen_success.call_args_list[0][0][0]
-        assert "--mem 1" in popen_call_str
+        assert "--mem 1000" in popen_call_str
 
-    def test_array_execs_omits_first_task_of_each_chunk(self, tmp_path):
-        """For each chunk, first task uses base exec command and is absent from map."""
+    def test_chunked_scripts_reindex_tasks_from_1_per_chunk(self, tmp_path):
+        """Each chunk uses 1-based local task indices in both script and registration."""
         executor = self._build_executor(tmp_path, array_limit=3)
         jobs = self._make_jobs(n=5)
 
         with patch("snakemake_executor_plugin_slurm.subprocess.Popen") as mock_popen:
-            proc = MagicMock()
-            proc.communicate.return_value = ("333333", "")
-            proc.returncode = 0
-            mock_popen.return_value = proc
-            executor.run_array_jobs(jobs)
-
-        first_call_str = mock_popen.call_args_list[0][0][0]
-        second_call_str = mock_popen.call_args_list[1][0][0]
-
-        assert '--wrap="snakemake_exec_1 ' in first_call_str
-        assert '--wrap="snakemake_exec_4 ' in second_call_str
-
-        first_match = re.search(
-            r"--slurm-jobstep-array-execs=(?:'([A-Za-z0-9+/=]+)'|([A-Za-z0-9+/=]+))",
-            first_call_str,
-        )
-        second_match = re.search(
-            r"--slurm-jobstep-array-execs=(?:'([A-Za-z0-9+/=]+)'|([A-Za-z0-9+/=]+))",
-            second_call_str,
-        )
-        assert first_match and second_match
-
-        first_payload = first_match.group(1) or first_match.group(2)
-        second_payload = second_match.group(1) or second_match.group(2)
-        first_map = json.loads(base64.b64decode(first_payload).decode("utf-8"))
-        second_map = json.loads(base64.b64decode(second_payload).decode("utf-8"))
-
-        assert "1" not in first_map
-        assert "2" in first_map
-        assert "3" in first_map
-        assert "4" not in second_map
-        assert "5" in second_map
-
-    def test_array_limit_produces_chunked_sbatch_calls(self, tmp_path):
-        """5 jobs with array_limit=3 → 2 Popen calls: --array=1-3 and --array=4-5."""
-        executor = self._build_executor(tmp_path, array_limit=3)
-        jobs = self._make_jobs(n=5)
-
-        with patch("snakemake_executor_plugin_slurm.subprocess.Popen") as mock_popen:
-            proc = MagicMock()
-            proc.communicate.return_value = ("111111", "")
-            proc.returncode = 0
-            mock_popen.return_value = proc
+            proc1 = MagicMock()
+            proc1.communicate.return_value = ("333333", "")
+            proc1.returncode = 0
+            proc2 = MagicMock()
+            proc2.communicate.return_value = ("444444", "")
+            proc2.returncode = 0
+            mock_popen.side_effect = [proc1, proc2]
             executor.run_array_jobs(jobs)
 
         assert mock_popen.call_count == 2
         first_call_str = mock_popen.call_args_list[0][0][0]
         second_call_str = mock_popen.call_args_list[1][0][0]
         assert "--array=1-3" in first_call_str
-        assert "--array=4-5" in second_call_str
+        assert "--array=1-2" in second_call_str
 
-    def test_e2big_retries_with_stdin_script_mode(self, tmp_path):
-        """If --wrap exceeds argv size, retry once via /dev/stdin script mode."""
-        executor = self._build_executor(tmp_path)
-        jobs = self._make_jobs(n=3)
+        first_script = proc1.communicate.call_args.kwargs["input"]
+        second_script = proc2.communicate.call_args.kwargs["input"]
+        assert "1)\nsnakemake_exec_1\n;;" in first_script
+        assert "2)\nsnakemake_exec_2\n;;" in first_script
+        assert "3)\nsnakemake_exec_3\n;;" in first_script
+        assert "1)\nsnakemake_exec_4\n;;" in second_script
+        assert "2)\nsnakemake_exec_5\n;;" in second_script
+
+        external_ids = [
+            c[0][0].external_jobid
+            for c in executor._report_job_submission_threadsafe.call_args_list
+        ]
+        assert external_ids == [
+            "333333_1",
+            "333333_2",
+            "333333_3",
+            "444444_1",
+            "444444_2",
+        ]
+
+    def test_script_byte_budget_splits_array_into_chunks(self, tmp_path, monkeypatch):
+        """Jobs are split across chunks when dispatch script exceeds byte budget."""
+        monkeypatch.setattr(
+            "snakemake_executor_plugin_slurm._MAX_ARRAY_SCRIPT_BYTES", 300
+        )
+        executor = self._build_executor(tmp_path, array_limit=100)
+        executor.format_job_exec = MagicMock(
+            side_effect=lambda job: f"cmd_{job.jobid}_" + "x" * 95
+        )
+        jobs = self._make_jobs(n=4)
 
         with patch("snakemake_executor_plugin_slurm.subprocess.Popen") as mock_popen:
-            proc = MagicMock()
-            proc.communicate.return_value = ("222222", "")
-            proc.returncode = 0
-            mock_popen.side_effect = [
-                OSError(errno.E2BIG, "Argument list too long"),
-                proc,
-            ]
-
+            procs = []
+            for idx in range(1, 5):
+                p = MagicMock()
+                p.communicate.return_value = (str(100000 + idx), "")
+                p.returncode = 0
+                procs.append(p)
+            mock_popen.side_effect = procs
             executor.run_array_jobs(jobs)
 
-        assert mock_popen.call_count == 2
-        first_call_str = mock_popen.call_args_list[0][0][0]
-        second_call_str = mock_popen.call_args_list[1][0][0]
-        assert "--wrap=" in first_call_str
-        assert "/dev/stdin" in second_call_str
-        assert proc.communicate.call_args.kwargs["input"].startswith("#!/bin/sh")
+        assert mock_popen.call_count > 1
+        dispatched_cmds = []
+        for idx in range(mock_popen.call_count):
+            script = procs[idx].communicate.call_args.kwargs["input"]
+            for job in jobs:
+                marker = f"cmd_{job.jobid}_"
+                if marker in script:
+                    dispatched_cmds.append(job.jobid)
+        assert dispatched_cmds == [1, 2, 3, 4]
+
+    def test_newline_in_exec_command_reports_error(self, tmp_path):
+        """A newline in a formatted exec command is rejected safely."""
+        executor = self._build_executor(tmp_path)
+        executor.format_job_exec = MagicMock(return_value="echo hi\nrm -rf /")
+        jobs = self._make_jobs(n=2)
+
+        executor.run_array_jobs(jobs)
+
+        assert executor._report_job_error_threadsafe.call_count == 2
+        for c in executor._report_job_error_threadsafe.call_args_list:
+            assert "newline" in c[0][1].lower()
 
     def test_non_empty_wildcards_in_comment_triggers_warning(
         self, tmp_path, mock_popen_success
