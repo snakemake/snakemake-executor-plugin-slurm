@@ -154,7 +154,7 @@ def parse_sacct_data(lines, e_threshold, run_uuid, logger):
 
     # Log warnings for low efficiency
     for _, row in df.iterrows():
-        if row["CPU Efficiency (%)"] < e_threshold:
+        if row["CPU Efficiency (%)"] < e_threshold * 100:
             if nocomment:
                 logger.warning(
                     f"Job {row['JobID']} ({row['JobName']}) "

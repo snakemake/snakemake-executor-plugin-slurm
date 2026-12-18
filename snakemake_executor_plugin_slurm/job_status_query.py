@@ -1,5 +1,6 @@
 import asyncio
 import shlex
+import shutil
 import subprocess
 import re
 import csv
@@ -66,16 +67,10 @@ def get_min_job_age():
 
 def is_query_tool_available(tool_name):
     """
-    Check if the sacct command is available on the system.
-    Returns True if sacct is available, False otherwise.
+    Check if a SLURM query command is available on PATH.
+    Returns True if available, False otherwise.
     """
-    cmd = f"which {tool_name}"
-    cmd = shlex.split(cmd)
-    try:
-        subprocess.check_output(cmd, stderr=subprocess.PIPE)
-        return True
-    except subprocess.CalledProcessError:
-        return False
+    return shutil.which(tool_name) is not None
 
 
 def should_recommend_squeue_status_command(min_threshold_seconds=120):

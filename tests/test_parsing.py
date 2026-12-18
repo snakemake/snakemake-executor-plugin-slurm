@@ -1,6 +1,7 @@
 """Tests for parsing functions that don't require SLURM to be installed."""
 
 from io import StringIO
+from unittest.mock import MagicMock
 import pandas as pd
 from snakemake_executor_plugin_slurm.efficiency_report import (
     parse_sacct_data,
@@ -35,6 +36,27 @@ def test_parse_sacct_data():
     assert all(df["RequestedMem_MB"] == 32000.0)
     # check that MaxRSS_MB is properly calculated from job steps
     assert df.iloc[0]["MaxRSS_MB"] > 0  # Should have actual memory usage from job step
+
+
+def test_parse_sacct_data_efficiency_threshold_fraction():
+    """e_threshold is a fraction in (0, 1]; compare against percentage * 100."""
+    # Job 100: 05:00 CPU / 10:00 elapsed on 1 CPU = 50% -> below 0.8 (80%) -> warns
+    # Job 101: 09:30 CPU / 10:00 elapsed on 1 CPU = 95% -> above 0.8 (80%) -> no warn
+    lines = [
+        "100|uuid|rule_a|00:10:00|00:05:00|1|1||1000M",
+        "100.0|python||00:10:00|00:05:00|1|1|100M|",
+        "101|uuid|rule_b|00:10:00|00:09:30|1|1||1000M",
+        "101.0|python||00:10:00|00:09:30|1|1|100M|",
+    ]
+    logger = MagicMock()
+
+    df = parse_sacct_data(lines=lines, e_threshold=0.8, run_uuid="uuid", logger=logger)
+
+    assert len(df) == 2
+    logger.warning.assert_called_once()
+    warning_msg = logger.warning.call_args[0][0]
+    assert "100.0" in warning_msg
+    assert "rule_a" in warning_msg
 
 
 class TestTimeToSeconds:

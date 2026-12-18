@@ -1,13 +1,14 @@
 """Unit tests for get_account_arg() method."""
 
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from snakemake_interface_common.exceptions import WorkflowError
 
 from snakemake_executor_plugin_slurm import Executor
-from snakemake_executor_plugin_slurm.accounts import validate_account
+from snakemake_executor_plugin_slurm.accounts import get_account, validate_account
 
 
 class _Resources(dict):
@@ -100,6 +101,40 @@ class TestGetAccountArg:
         result = next(executor.get_account_arg(job))
         assert result == " -A nhr-zdvhpc"
 
+    @patch("snakemake_executor_plugin_slurm.get_account")
+    @patch("snakemake_executor_plugin_slurm.validate_account")
+    def test_explicit_account_validation_is_cached(
+        self, mock_validate_account, mock_get_account
+    ):
+        """Repeated submissions for the same slurm_account validate only once."""
+        executor = self._make_executor_stub()
+        mock_validate_account.return_value = "myaccount"
+        job1 = _make_mock_job(slurm_account="myaccount")
+        job2 = _make_mock_job(slurm_account="myaccount")
+
+        assert next(executor.get_account_arg(job1)) == " -A myaccount"
+        assert next(executor.get_account_arg(job2)) == " -A myaccount"
+        mock_validate_account.assert_called_once_with("myaccount", executor.logger)
+
+    @patch("snakemake_executor_plugin_slurm.get_account")
+    @patch("snakemake_executor_plugin_slurm.validate_account")
+    def test_no_account_suppresses_explicit_and_guessed_accounts(
+        self, mock_validate_account, mock_get_account
+    ):
+        """--slurm-no-account yields '' and skips both guessing and validation."""
+        executor = self._make_executor_stub()
+        executor.workflow = SimpleNamespace(
+            executor_settings=SimpleNamespace(no_account=True)
+        )
+
+        explicit_job = _make_mock_job(slurm_account="myaccount")
+        guessed_job = _make_mock_job()
+
+        assert next(executor.get_account_arg(explicit_job)) == ""
+        assert next(executor.get_account_arg(guessed_job)) == ""
+        mock_validate_account.assert_not_called()
+        mock_get_account.assert_not_called()
+
 
 class TestValidateAccount:
     @patch("snakemake_executor_plugin_slurm.accounts.subprocess.check_output")
@@ -135,4 +170,38 @@ class TestValidateAccount:
         mock_check_output.return_value = "\n"
 
         assert validate_account("anything", logger) == ""
+        logger.warning.assert_called_once()
+
+    @patch("snakemake_executor_plugin_slurm.accounts.subprocess.check_output")
+    def test_validate_account_falls_back_to_sshare_when_sacctmgr_missing(
+        self, mock_check_output
+    ):
+        logger = MagicMock()
+        mock_check_output.side_effect = [
+            FileNotFoundError("sacctmgr not found"),
+            "nhr-zdvhpc\nki-workflow\n",
+        ]
+
+        assert validate_account("ki-workflow", logger) == "ki-workflow"
+
+
+class TestGetAccount:
+    @patch("snakemake_executor_plugin_slurm.accounts.subprocess.check_output")
+    def test_get_account_returns_last_non_empty_line(self, mock_check_output):
+        logger = MagicMock()
+        mock_check_output.return_value = "old_account\nrecent_account\n\n"
+
+        account = get_account(logger)
+
+        assert account == "recent_account"
+        cmd = mock_check_output.call_args[0][0]
+        assert "|" not in cmd
+        assert "tail" not in cmd
+
+    @patch("snakemake_executor_plugin_slurm.accounts.subprocess.check_output")
+    def test_get_account_returns_none_when_sacct_missing(self, mock_check_output):
+        logger = MagicMock()
+        mock_check_output.side_effect = FileNotFoundError("sacct not found")
+
+        assert get_account(logger) is None
         logger.warning.assert_called_once()
