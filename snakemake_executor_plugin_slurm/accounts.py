@@ -16,10 +16,11 @@ def validate_account(account, logger):
     sacctmgr_report = sshare_report = ""
     try:
         accounts = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        detail = getattr(e, "stderr", None) or str(e)
         sacctmgr_report = (
             "Unable to test the validity of the given or guessed"
-            f" SLURM account '{account}' with sacctmgr: {e.stderr}."
+            f" SLURM account '{account}' with sacctmgr: {detail}."
         )
         accounts = ""
 
@@ -28,10 +29,11 @@ def validate_account(account, logger):
         cmd = shlex.split(cmd)
         try:
             accounts = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE)
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            detail = getattr(e, "stderr", None) or str(e)
             sshare_report = (
                 "Unable to test the validity of the given or guessed "
-                f"SLURM account '{account}' with sshare: {e.stderr}."
+                f"SLURM account '{account}' with sshare: {detail}."
             )
             raise WorkflowError(
                 f"The 'sacctmgr' reported: '{sacctmgr_report}' "
@@ -65,17 +67,19 @@ def get_account(logger):
     tries to deduce the account from recent jobs,
     returns None, if none is found
     """
-    cmd = f'sacct -nu "{getpass.getuser()}" -o Account%256 | tail -1'
-    cmd = shlex.split(cmd)
+    cmd = ["sacct", "-nu", getpass.getuser(), "-o", "Account%256"]
     try:
         sacct_out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE)
-        possible_account = sacct_out.replace("(null)", "").strip()
-        if possible_account == "none":  # some clusters may not use an account
-            return None
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        detail = getattr(e, "stderr", None) or str(e)
         logger.warning(
-            f"No account was given, not able to get a SLURM account via sacct: "
-            f"{e.stderr}"
+            f"No account was given, not able to get a SLURM account via sacct: {detail}"
         )
+        return None
+    lines = [line.strip() for line in sacct_out.splitlines() if line.strip()]
+    if not lines:
+        return None
+    possible_account = lines[-1].replace("(null)", "").strip()
+    if not possible_account or possible_account == "none":
         return None
     return possible_account

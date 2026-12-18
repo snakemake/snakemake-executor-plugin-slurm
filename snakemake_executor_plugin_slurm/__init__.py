@@ -73,6 +73,76 @@ from .validation import (
     validate_status_command_settings,
 )
 
+_SACCT_REASON_BATCH_SIZE = 200
+
+
+async def _fetch_sacct_failure_reasons(
+    job_ids: List[str], logger
+) -> dict[str, List[str]]:
+    """Query sacct in batches for per-step failure reasons."""
+    unique_ids = list(dict.fromkeys(str(jid) for jid in job_ids if jid))
+    reasons_by_jobid: dict[str, List[str]] = {}
+    for start in range(0, len(unique_ids), _SACCT_REASON_BATCH_SIZE):
+        batch = unique_ids[start : start + _SACCT_REASON_BATCH_SIZE]
+        cmd = [
+            "sacct",
+            "-j",
+            ",".join(batch),
+            "--noheader",
+            "--parsable2",
+            "--format=JobID,State,ExitCode,Reason",
+        ]
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            OSError,
+        ) as e:
+            stderr_msg = getattr(e, "stderr", None)
+            detail = stderr_msg.strip() if stderr_msg else str(e)
+            logger.warning(
+                "Failed to retrieve jobstep reasons for SLURM jobs "
+                f"{','.join(batch)}: {detail}"
+            )
+            continue
+
+        if result.returncode != 0:
+            stderr_msg = (result.stderr or "").strip()
+            logger.warning(
+                "Failed to retrieve jobstep reasons for SLURM jobs "
+                f"{','.join(batch)}: {stderr_msg}"
+            )
+            continue
+
+        for line in (result.stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split("|")
+            if len(parts) >= 4:
+                step_id = parts[0].strip()
+                step_state = parts[1].strip()
+                exit_code = parts[2].strip()
+                reason = "|".join(parts[3:]).strip()
+                base_id = step_id.split(".", 1)[0]
+                entry = f"{step_id}: {step_state} (exit {exit_code})"
+                if reason and reason != "None":
+                    entry += f", {reason}"
+                reasons_by_jobid.setdefault(base_id, []).append(entry)
+            elif parts[0].strip():
+                base_id = parts[0].strip().split(".", 1)[0]
+                reasons_by_jobid.setdefault(base_id, []).append(line)
+
+    return reasons_by_jobid
+
 
 def _get_status_command_default():
     """Get smart default for status_command based on cluster configuration."""
@@ -495,6 +565,7 @@ class Executor(RemoteExecutor):
             )
         self.logger.info(f"SLURM run ID: {self.run_uuid}")
         self._fallback_account_arg = None
+        self._validated_accounts = {}
         self._fallback_partition = None
         self._preemption_warning = False  # no preemption warning has been issued
         self._submitted_job_clusters = set()  # track clusters of submitted jobs
@@ -1449,6 +1520,7 @@ class Executor(RemoteExecutor):
 
         if status_of_jobs is not None:
             any_finished = False
+            failed_jobs_for_reasons = []
             self.logger.debug(
                 f"Status query returned {len(status_of_jobs)} job IDs: "
                 f"{list(status_of_jobs.keys())[:10]}..."  # Show first 10
@@ -1515,11 +1587,7 @@ We leave it to SLURM to resume your job(s)""")
                     # Always track the failed node so future submissions exclude it,
                     # regardless of whether requeue is enabled.
                     if is_query_tool_available("sacct"):
-                        newly_failed = self._failed_nodes.update(
-                            add_failing_nodes(j.external_jobid)
-                        )
-                        if newly_failed:
-                            self._failed_nodes.update(newly_failed)
+                        self._failed_nodes.update(add_failing_nodes(j.external_jobid))
                     else:
                         self.logger.debug(
                             "sacct not available; cannot track failed node"
@@ -1557,31 +1625,33 @@ We leave it to SLURM to resume your job(s)""")
                         self.report_job_error(j, msg=msg, aux_logs=[slurm_logfile_str])
                         active_jobs_seen_by_sacct.discard(j.external_jobid)
                         continue
-                    reasons = []
-                    for step in range(10):  # Iterate over up to 10 job steps
-                        reason_command = (
-                            f"sacct -j {j.external_jobid}.{step} "
-                            "--format=Reason --noheader"
+                    if status == "CANCELLED" or status.startswith("CANCELLED"):
+                        msg = (
+                            f"SLURM-job '{j.external_jobid}' failed, "
+                            f"SLURM status is: '{status}'."
                         )
-                        try:
-                            reason_output = subprocess.check_output(
-                                reason_command,
-                                shell=True,
-                                text=True,
-                                stderr=subprocess.PIPE,
-                            ).strip()
-                            if reason_output:
-                                reasons.append(f"Step {step}: {reason_output}")
-                        except subprocess.CalledProcessError as e:
-                            self.logger.warning(
-                                f"Failed to retrieve jobstep reason for SLURM job "
-                                f"'{j.external_jobid}.{step}': {e.stderr.strip()}"
-                            )
-                            reasons.append(f"Step {step}: Unable to retrieve reason")
+                        self.report_job_error(j, msg=msg, aux_logs=[slurm_logfile_str])
+                        active_jobs_seen_by_sacct.discard(j.external_jobid)
+                        continue
+                    failed_jobs_for_reasons.append((j, status, slurm_logfile_str))
+                    continue
+                else:  # still running?
+                    yield j
 
-                    if not reasons:
-                        reasons.append("Unknown")
-
+            if failed_jobs_for_reasons:
+                reasons_by_jobid = await _fetch_sacct_failure_reasons(
+                    [j.external_jobid for j, _, _ in failed_jobs_for_reasons],
+                    self.logger,
+                )
+                for j, status, slurm_logfile_str in failed_jobs_for_reasons:
+                    reasons = next(
+                        (
+                            reasons_by_jobid[candidate]
+                            for candidate in _status_lookup_ids(j.external_jobid)
+                            if reasons_by_jobid.get(candidate)
+                        ),
+                        None,
+                    ) or ["Unknown"]
                     if len(reasons) == 1:
                         msg = (
                             f"SLURM-job '{j.external_jobid}' failed, "
@@ -1596,8 +1666,6 @@ We leave it to SLURM to resume your job(s)""")
                         )
                     self.report_job_error(j, msg=msg, aux_logs=[slurm_logfile_str])
                     active_jobs_seen_by_sacct.discard(j.external_jobid)
-                else:  # still running?
-                    yield j
 
             if not any_finished:
                 self.next_seconds_between_status_checks = min(
@@ -1620,6 +1688,14 @@ We leave it to SLURM to resume your job(s)""")
         returns a default account, if applicable
         else raises an error - implicetly.
         """
+        executor_settings = getattr(
+            getattr(self, "workflow", None), "executor_settings", None
+        )
+        if getattr(executor_settings, "no_account", False):
+            yield ""
+            return
+        if not hasattr(self, "_validated_accounts"):
+            self._validated_accounts = {}
         if job.resources.get("slurm_account"):
             # split the account upon ',' and whitespace, to allow
             # multiple accounts being given
@@ -1630,13 +1706,17 @@ We leave it to SLURM to resume your job(s)""")
             ]
             canonical_accounts = []
             for account in accounts:
-                # here, we check whether the given account is valid
-                # if not, a WorkflowError is raised
-                canonical_account = validate_account(account, self.logger)
-                # Keep the original account when validation does not provide a
-                # canonical value (or in tests where the validator is mocked).
-                if not isinstance(canonical_account, str) or not canonical_account:
-                    canonical_account = account
+                if account in self._validated_accounts:
+                    canonical_account = self._validated_accounts[account]
+                else:
+                    # here, we check whether the given account is valid
+                    # if not, a WorkflowError is raised
+                    canonical_account = validate_account(account, self.logger)
+                    # Keep the original account when validation does not provide a
+                    # canonical value (or in tests where the validator is mocked).
+                    if not isinstance(canonical_account, str) or not canonical_account:
+                        canonical_account = account
+                    self._validated_accounts[account] = canonical_account
                 canonical_accounts.append(canonical_account)
             # sbatch only allows one account per submission
             # yield one after the other, if multiple were given
