@@ -1,6 +1,8 @@
 """Unit tests for get_account_arg() method."""
 
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -48,6 +50,7 @@ class TestGetAccountArg:
         executor = Executor.__new__(Executor)
         executor.logger = MagicMock()
         executor._fallback_account_arg = None
+        executor._account_lock = threading.Lock()
         return executor
 
     # Patches prevent actual SLURM command execution (sacct/sacctmgr).
@@ -99,6 +102,44 @@ class TestGetAccountArg:
 
         result = next(executor.get_account_arg(job))
         assert result == " -A nhr-zdvhpc"
+
+    @patch("snakemake_executor_plugin_slurm.accounts.subprocess.check_output")
+    def test_concurrent_failed_account_guess_is_logged_once(self, mock_check_output):
+        executor = self._make_executor_stub()
+        job = _make_mock_job()
+        started = threading.Event()
+        second_started = threading.Event()
+        second_lookup = threading.Event()
+        release = threading.Event()
+
+        def fail_lookup(*args, **kwargs):
+            if started.is_set():
+                second_lookup.set()
+            started.set()
+            assert release.wait(timeout=5)
+            raise subprocess.CalledProcessError(1, ["sacct"], stderr="unavailable")
+
+        def submit_second():
+            second_started.set()
+            return next(executor.get_account_arg(job))
+
+        mock_check_output.side_effect = fail_lookup
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(lambda: next(executor.get_account_arg(job)))
+            assert started.wait(timeout=5)
+            second = pool.submit(submit_second)
+            assert second_started.wait(timeout=5)
+            second_lookup.wait(timeout=0.2)
+            release.set()
+            assert [first.result(), second.result()] == ["", ""]
+
+        mock_check_output.assert_called_once()
+        messages = [call.args[0] for call in executor.logger.warning.call_args_list]
+        assert sum("No SLURM account given" in message for message in messages) == 1
+        assert sum("No account was given" in message for message in messages) == 1
+        assert (
+            sum("Unable to guess SLURM account" in message for message in messages) == 1
+        )
 
 
 class TestValidateAccount:

@@ -15,9 +15,10 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import List, Generator, Optional
+from typing import Callable, List, Generator, Optional
 import uuid
 import zlib
 
@@ -495,6 +496,9 @@ class Executor(RemoteExecutor):
             )
         self.logger.info(f"SLURM run ID: {self.run_uuid}")
         self._fallback_account_arg = None
+        self._account_lock = threading.Lock()
+        self._log_once_lock = threading.Lock()
+        self._logged_messages = set()
         self._fallback_partition = None
         self._preemption_warning = False  # no preemption warning has been issued
         self._submitted_job_clusters = set()  # track clusters of submitted jobs
@@ -866,12 +870,7 @@ class Executor(RemoteExecutor):
             }
 
             if not jobs[0].resources.get("runtime"):
-                self.logger.warning(
-                    "No wall time information given. This might or might not "
-                    "work on your cluster. "
-                    "If not, specify the resource runtime in your rule or as "
-                    "a reasonable default via --default-resources."
-                )
+                self._warn_missing_runtime()
 
             if not jobs[0].resources.get("mem_mb_per_cpu") and not jobs[
                 0
@@ -1133,12 +1132,7 @@ class Executor(RemoteExecutor):
             call += set_gres_string(job)
 
             if not job.resources.get("runtime"):
-                self.logger.warning(
-                    "No wall time information given. This might or might not "
-                    "work on your cluster. "
-                    "If not, specify the resource runtime in your rule or as "
-                    "a reasonable default via --default-resources."
-                )
+                self._warn_missing_runtime()
 
             if not job.resources.get("mem_mb_per_cpu") and not job.resources.get(
                 "mem_mb"
@@ -1614,6 +1608,25 @@ We leave it to SLURM to resume your job(s)""")
         """
         cancel_slurm_jobs(active_jobs, self._submitted_job_clusters, self.logger)
 
+    def _log_once(self, key: str, message: str, log: Callable[[str], None]) -> None:
+        with self._log_once_lock:
+            if key not in self._logged_messages:
+                log(message)
+                self._logged_messages.add(key)
+
+    def _warn_missing_runtime(self) -> None:
+        self._log_once(
+            "missing_runtime",
+            "No wall time information given. This might or might not "
+            "work on your cluster. "
+            "If not, specify the resource runtime in your rule or as "
+            "a reasonable default via --default-resources.",
+            self.logger.warning,
+        )
+
+    def _log_partition_selection(self, message: str) -> None:
+        self._log_once("partition_selection", message, self.logger.info)
+
     def get_account_arg(self, job: JobExecutorInterface):
         """
         checks whether the desired account is valid,
@@ -1645,22 +1658,27 @@ We leave it to SLURM to resume your job(s)""")
             for canonical_account in canonical_accounts:
                 yield f" -A {shlex.quote(canonical_account)}"
         else:
-            if self._fallback_account_arg is None:
-                self.logger.warning("No SLURM account given, trying to guess.")
-                account = get_account(self.logger)
-                if account:
-                    self.logger.warning(f"Guessed SLURM account: {account}")
-                    canonical_account = validate_account(f"{account}", self.logger)
-                    if not isinstance(canonical_account, str) or not canonical_account:
-                        canonical_account = str(account)
-                    self._fallback_account_arg = f" -A {shlex.quote(canonical_account)}"
-                else:
-                    self.logger.warning(
-                        "Unable to guess SLURM account. Trying to proceed without."
-                    )
-                    self._fallback_account_arg = (
-                        ""  # no account specific args for sbatch
-                    )
+            with self._account_lock:
+                if self._fallback_account_arg is None:
+                    self.logger.warning("No SLURM account given, trying to guess.")
+                    account = get_account(self.logger)
+                    if account:
+                        self.logger.warning(f"Guessed SLURM account: {account}")
+                        canonical_account = validate_account(f"{account}", self.logger)
+                        if (
+                            not isinstance(canonical_account, str)
+                            or not canonical_account
+                        ):
+                            canonical_account = str(account)
+                        self._fallback_account_arg = (
+                            f" -A {shlex.quote(canonical_account)}"
+                        )
+                    else:
+                        self.logger.warning(
+                            "Unable to guess SLURM account. Trying to proceed without."
+                        )
+                        # no account specific args for sbatch
+                        self._fallback_account_arg = ""
             yield self._fallback_account_arg
 
     def get_partition_arg(self, job: JobExecutorInterface):
@@ -1698,7 +1716,12 @@ We leave it to SLURM to resume your job(s)""")
                 ):
                     # Partition exists but is for a different cluster:
                     # use auto-selection
-                    partition = get_best_partition(self._partitions, job, self.logger)
+                    partition = get_best_partition(
+                        self._partitions,
+                        job,
+                        self.logger,
+                        self._log_partition_selection,
+                    )
                 else:
                     partition = job.resources.slurm_partition
             else:
@@ -1706,7 +1729,9 @@ We leave it to SLURM to resume your job(s)""")
 
         # If no partition was selected yet, try auto-selection
         if not partition and self._partitions:
-            partition = get_best_partition(self._partitions, job, self.logger)
+            partition = get_best_partition(
+                self._partitions, job, self.logger, self._log_partition_selection
+            )
 
         # we didnt get a partition yet so try fallback.
         if not partition:

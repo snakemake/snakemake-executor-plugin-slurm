@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional, List, Dict
+from typing import Callable, Optional, List, Dict
 import yaml
 from pathlib import Path
 from math import inf, isinf
@@ -259,6 +259,7 @@ def get_best_partition(
     candidate_partitions: List["Partition"],
     job: JobExecutorInterface,
     logger: LoggerExecutorInterface,
+    log_selection: Optional[Callable[[str], None]] = None,
 ) -> Optional[str]:
     scored_partitions = []
     for p in candidate_partitions:
@@ -270,7 +271,7 @@ def get_best_partition(
     if scored_partitions:
         best_partition, best_score = max(scored_partitions, key=lambda x: x[1])
         partition = best_partition.name
-        logger.info(
+        (log_selection or logger.info)(
             f"Auto-selected partition '{partition}' for job {job.name} "
             f"with score {best_score:.3f}"
         )
