@@ -15,6 +15,7 @@ import base64
 import errno
 import json
 import re
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -73,6 +74,9 @@ def _make_executor_stub(array_jobs=None, array_limit=100):
     executor.logger = MagicMock()
     executor.run_uuid = "test-run-uuid"
     executor._fallback_account_arg = None
+    executor._account_lock = threading.Lock()
+    executor._log_once_lock = threading.Lock()
+    executor._logged_messages = set()
     executor._fallback_partition = None
     executor._partitions = None
     executor._failed_nodes = set()
@@ -348,6 +352,40 @@ class TestRunArrayJobs:
         return [_make_mock_job(rule_name=rule_name, jobid=i) for i in range(1, n + 1)]
 
     # --- tests -------------------------------------------------------------
+
+    def test_missing_runtime_warned_once_across_single_and_array_submissions(
+        self, tmp_path, mock_popen_success
+    ):
+        executor = self._build_executor(tmp_path)
+        executor.run_job(_make_mock_job(jobid=1))
+        executor.run_array_jobs(self._make_jobs(n=2))
+        executor.run_job(_make_mock_job(jobid=2))
+
+        assert executor._report_job_submission_threadsafe.call_count == 4
+        messages = [call.args[0] for call in executor.logger.warning.call_args_list]
+        assert (
+            sum("No wall time information given" in message for message in messages)
+            == 1
+        )
+
+    def test_runtime_warning_is_per_executor_and_only_for_missing_runtime(
+        self, tmp_path, mock_popen_success
+    ):
+        for _ in range(2):
+            executor = self._build_executor(tmp_path)
+            executor.run_job(_make_mock_job(runtime=60))
+            assert not any(
+                "No wall time information given" in call.args[0]
+                for call in executor.logger.warning.call_args_list
+            )
+            executor.run_array_jobs(self._make_jobs(n=2))
+            executor.run_job(_make_mock_job())
+            messages = [call.args[0] for call in executor.logger.warning.call_args_list]
+            assert (
+                sum("No wall time information given" in message for message in messages)
+                == 1
+            )
+            assert executor._report_job_submission_threadsafe.call_count == 4
 
     def test_logfile_per_task_uses_resolved_jobid_and_index(
         self, tmp_path, mock_popen_success

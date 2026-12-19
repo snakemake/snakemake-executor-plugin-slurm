@@ -1,10 +1,12 @@
 import tempfile
+import threading
 import yaml
 
 import pytest
 from pathlib import Path
 from unittest.mock import MagicMock
 from snakemake_interface_common.exceptions import WorkflowError
+from snakemake_executor_plugin_slurm import Executor
 from snakemake_executor_plugin_slurm.partitions import (
     read_partition_file,
     get_best_partition,
@@ -287,6 +289,29 @@ class TestPartitionSelection:
             )
         finally:
             temp_path.unlink()
+
+    def test_executor_logs_auto_selection_once_but_selects_for_each_job(
+        self, basic_partition_config, temp_yaml_file, mock_job
+    ):
+        path = temp_yaml_file(basic_partition_config)
+        try:
+            executor = Executor.__new__(Executor)
+            executor.logger = MagicMock()
+            executor._log_once_lock = threading.Lock()
+            executor._logged_messages = set()
+            executor._partitions = read_partition_file(path)
+            executor._fallback_partition = None
+            cpu = mock_job(threads=4, mem_mb=16000, runtime=60)
+            gpu = mock_job(threads=2, mem_mb=32000, runtime=300, gpu=2)
+
+            assert executor.get_partition_arg(cpu) == " -p default"
+            assert executor.get_partition_arg(gpu) == " -p gpu"
+            messages = [call.args[0] for call in executor.logger.info.call_args_list]
+            assert (
+                sum("Auto-selected partition" in message for message in messages) == 1
+            )
+        finally:
+            path.unlink()
 
     def test_basic_partition_selection_gpu_job(
         self, basic_partition_config, temp_yaml_file, mock_job, mock_logger
