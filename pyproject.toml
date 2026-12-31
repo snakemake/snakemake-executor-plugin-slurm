@@ -84,11 +84,12 @@ format = {cmd = "ruff format", default-environment = "quality"}
 lint   = {cmd = "ruff check .", default-environment = "quality"}
 
 [tool.pixi.feature.build.pypi-dependencies]
-build = "*"
-twine = "*"
+build = ">=1.6.1, <2"
+hatchling = ">=1.33.0, <2"
+twine = ">=7.0.0, <8"
 
 [tool.pixi.feature.build.tasks]
-build-check = {cmd = "python -m build && twine check dist/*"}
+build-check = {cmd = "python -m build --no-isolation && twine check dist/*", default-environment = "publish"}
 
 [build-system]
 build-backend = "hatchling.build"
